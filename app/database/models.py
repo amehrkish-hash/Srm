@@ -199,3 +199,13 @@ class AgentConversation(Base):
     role = Column(String(20))                         # user / assistant / system
     content = Column(Text)
     created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class LoginAttempt(Base):
+    """Persistent failed-login tracking for basic brute-force throttling."""
+    __tablename__ = "login_attempts"
+
+    id = Column(Integer, primary_key=True, index=True)
+    username = Column(String(120), nullable=False, index=True)
+    succeeded = Column(Boolean, nullable=False, default=False)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False, index=True)
