@@ -2,6 +2,11 @@
 
 import argparse
 from getpass import getpass
+from pathlib import Path
+
+from dotenv import load_dotenv
+ROOT = Path(__file__).resolve().parents[2]
+load_dotenv(ROOT / ".env")
 
 from app.database.connection import init_db, get_db
 from app.database.models import User
