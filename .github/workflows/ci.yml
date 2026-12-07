@@ -16,7 +16,7 @@ jobs:
           python-version: "3.12"
           cache: pip
       - name: Install dependencies
-        run: python -m pip install -r requirements.txt
+        run: python -m pip install -r requirements-demo.txt
       - name: Compile Python sources
         run: python -m compileall -q app main.py demo_cli.py
       - name: Run tests
