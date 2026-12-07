@@ -3,8 +3,16 @@
 import os
 from typing import Annotated, Sequence, TypedDict
 
-from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
-from langchain_openai import ChatOpenAI
+try:
+    from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
+except ImportError:  # demo-only mode does not require the LangChain stack
+    class BaseMessage:
+        def __init__(self, content: str):
+            self.content = content
+    class HumanMessage(BaseMessage):
+        pass
+    class SystemMessage(BaseMessage):
+        pass
 
 try:
     from langgraph.graph import END, StateGraph
@@ -41,6 +49,10 @@ def get_llm():
     provider = os.getenv("LLM_PROVIDER", "openai").strip().lower()
     if provider == "demo" or os.getenv("SRM_DEMO_MODE", "false").lower() == "true":
         raise RuntimeError("Demo mode does not require an LLM client.")
+    try:
+        from langchain_openai import ChatOpenAI
+    except ImportError as exc:
+        raise RuntimeError("Install requirements.txt to enable live AI mode.") from exc
     if provider == "deepseek":
         api_key = os.getenv("DEEPSEEK_API_KEY", "").strip()
         if not api_key:
