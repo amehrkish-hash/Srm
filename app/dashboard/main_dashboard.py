@@ -10,6 +10,10 @@ import plotly.graph_objects as go
 import streamlit as st
 from dotenv import load_dotenv
 
+# Load project settings before importing modules that create the database engine.
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+load_dotenv(os.path.join(ROOT, ".env"))
+
 from app.auth.service import (
     authenticate_user, create_user, ensure_bootstrap_admin,
     set_user_active, set_user_password, audit_event,
@@ -22,9 +26,6 @@ from app.tools.srm_tools import (
     suggest_purchase, get_inventory_status, get_supplier_performance,
     recalculate_all_reorder_points,
 )
-
-ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-load_dotenv(os.path.join(ROOT, ".env"))
 st.set_page_config(
     page_title="دستیار هوشمند بازرگانی | پارس فولاد سبزوار",
     page_icon="🏭", layout="wide", initial_sidebar_state="expanded",
