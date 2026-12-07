@@ -5,10 +5,15 @@ from typing import Optional
 from sqlalchemy.orm import Session
 
 from app.database.connection import get_db
-from app.database.models import User
+from app.database.models import User, AuditLog
 from .security import hash_password, verify_password
 
 VALID_ROLES = {"admin", "purchasing", "warehouse", "viewer"}
+
+
+def audit_event(db: Session, username: str | None, action: str, details: str = "") -> None:
+    db.add(AuditLog(username=(username or "")[:120] or None, action=action[:80], details=details[:1000]))
+    db.commit()
 
 
 def create_user(db: Session, username: str, password: str, role: str = "viewer") -> User:
@@ -23,6 +28,7 @@ def create_user(db: Session, username: str, password: str, role: str = "viewer")
     user = User(username=username, password_hash=hash_password(password), role=role, is_active=True)
     db.add(user)
     db.commit()
+    audit_event(db, username, "user_created", f"role={role}")
     db.refresh(user)
     return user
 
@@ -51,9 +57,12 @@ def authenticate_user(username: str, password: str) -> Optional[dict]:
     with get_db() as db:
         user = db.query(User).filter(User.username == username).first()
         if user is None or not user.is_active:
+            audit_event(db, username, "login_failed", "unknown or inactive account")
             return None
         if not verify_password(password, user.password_hash):
+            audit_event(db, username, "login_failed", "invalid password")
             return None
+        audit_event(db, username, "login_succeeded")
         return {"id": user.id, "username": user.username, "role": user.role}
 
 
@@ -63,11 +72,17 @@ def set_user_password(db: Session, username: str, password: str) -> None:
         raise ValueError("User not found.")
     user.password_hash = hash_password(password)
     db.commit()
+    audit_event(db, user.username, "password_changed")
 
 
 def set_user_active(db: Session, username: str, active: bool) -> None:
     user = db.query(User).filter(User.username == username.strip().lower()).first()
     if user is None:
         raise ValueError("User not found.")
+    if not active and user.role == "admin":
+        other_admins = db.query(User).filter(User.role == "admin", User.is_active.is_(True), User.id != user.id).count()
+        if other_admins == 0:
+            raise ValueError("Cannot disable the last active administrator.")
     user.is_active = bool(active)
     db.commit()
+    audit_event(db, user.username, "user_enabled" if active else "user_disabled")
