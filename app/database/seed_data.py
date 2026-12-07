@@ -15,13 +15,10 @@ from .connection import init_db, get_db
 def seed_all():
     init_db()
     with get_db() as db:
-        # پاک کردن داده‌های قبلی (برای تست)
-        db.query(PurchaseOrderItem).delete()
-        db.query(PurchaseOrder).delete()
-        db.query(StockMovement).delete()
-        db.query(Part).delete()
-        db.query(Supplier).delete()
-        db.commit()
+        # Safe/idempotent demo seed: never erase or overwrite existing business records.
+        if db.query(Part).count() > 0 or db.query(Supplier).count() > 0:
+            print("ℹ️ Existing business data detected; demo seed skipped.")
+            return
 
         # ===================== تأمین‌کنندگان =====================
         suppliers = [
