@@ -1,0 +1,17 @@
+services:
+  srm-demo:
+    build: .
+    container_name: srm-demo
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      LLM_PROVIDER: demo
+      SRM_DEMO_MODE: "true"
+    ports:
+      - "127.0.0.1:8501:8501"
+    volumes:
+      - srm_data:/app/data
+
+volumes:
+  srm_data:

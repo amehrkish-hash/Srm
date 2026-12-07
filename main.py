@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 
 from dotenv import load_dotenv
-load_dotenv()
+load_dotenv(ROOT / ".env")
 
 from app.database.connection import init_db
 from app.database.seed_data import seed_all

@@ -1,348 +1,316 @@
-"""
-داشبورد مدیریتی + دستیار هوشمند
-شرکت پارس فولاد سبزوار
-"""
+"""Secure Streamlit dashboard for Pars Foolad SRM."""
 
-import streamlit as st
 import os
-import sys
-from pathlib import Path
+import time
 from datetime import datetime
+
+import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
-import pandas as pd
-
-# اضافه کردن مسیر پروژه
-ROOT = Path(__file__).resolve().parent.parent.parent
-sys.path.insert(0, str(ROOT))
-
+import streamlit as st
 from dotenv import load_dotenv
-load_dotenv(ROOT / ".env")
 
+# Load project settings before importing modules that create the database engine.
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+load_dotenv(os.path.join(ROOT, ".env"))
+
+from app.auth.service import (
+    authenticate_user, create_user, ensure_bootstrap_admin,
+    set_user_active, set_user_password, audit_event,
+)
 from app.database.connection import init_db, get_db
-from app.database.models import Part, Supplier, CriticalityLevel
+from app.database.models import Part, Supplier, CriticalityLevel, User, AuditLog
 from app.database.seed_data import seed_all
 from app.tools.srm_tools import (
-    get_management_summary,
-    get_critical_parts_at_risk,
-    suggest_purchase,
-    get_inventory_status
+    get_management_summary, get_critical_parts_at_risk,
+    suggest_purchase, get_inventory_status, get_supplier_performance,
+    recalculate_all_reorder_points,
 )
-from app.agent.srm_agent import SRMAgent
-
-# ============================================================
-# تنظیمات صفحه
-# ============================================================
-
 st.set_page_config(
     page_title="دستیار هوشمند بازرگانی | پارس فولاد سبزوار",
-    page_icon="🏭",
-    layout="wide",
-    initial_sidebar_state="expanded"
+    page_icon="🏭", layout="wide", initial_sidebar_state="expanded",
 )
 
-# استایل سفارشی
-st.markdown("""
-<style>
-    .main-header {
-        font-size: 1.8rem;
-        font-weight: 700;
-        color: #1e3a5f;
-        margin-bottom: 0.5rem;
-    }
-    .sub-header {
-        color: #5a6a7a;
-        font-size: 1rem;
-        margin-bottom: 1.5rem;
-    }
-    .metric-card {
-        background: linear-gradient(135deg, #1e3a5f 0%, #2c5282 100%);
-        padding: 1.2rem;
-        border-radius: 12px;
-        color: white;
-        text-align: center;
-    }
-    .stChatMessage {
-        direction: rtl;
-        text-align: right;
-    }
-</style>
-""", unsafe_allow_html=True)
-
-
-# ============================================================
-# مقداردهی اولیه
-# ============================================================
 
 @st.cache_resource
-def init_system():
+def initialize_database():
     init_db()
-    # اگر دیتابیس خالی باشد، داده نمونه بریز
     with get_db() as db:
-        count = db.query(Part).count()
-        if count == 0:
-            seed_all()
+        has_parts = db.query(Part).count() > 0
+        has_suppliers = db.query(Supplier).count() > 0
+    if not has_parts and not has_suppliers:
+        seed_all()  # non-destructive: seed_data refuses to overwrite an existing data set
+    ensure_bootstrap_admin()
     return True
 
-init_system()
 
-@st.cache_resource
-def get_agent():
-    return SRMAgent()
-
-agent = get_agent()
+initialize_database()
 
 
-# ============================================================
-# سایدبار
-# ============================================================
+def logout(reason: str = "user_logout"):
+    user = st.session_state.get("srm_user") or {}
+    if user.get("username"):
+        with get_db() as db:
+            audit_event(db, user["username"], reason)
+    for key in ("srm_user", "srm_login_time", "srm_agent", "srm_chat_messages"):
+        st.session_state.pop(key, None)
+    st.rerun()
+
+
+def render_login():
+    st.title("🏭 ورود به سامانه SRM پارس فولاد سبزوار")
+    st.caption("برای مشاهده داشبورد، با حساب کاربری سازمانی وارد شوید.")
+    with st.form("srm_login_form", clear_on_submit=True):
+        username = st.text_input("نام کاربری", autocomplete="username")
+        password = st.text_input("رمز عبور", type="password", autocomplete="current-password")
+        submitted = st.form_submit_button("ورود", type="primary", use_container_width=True)
+    if submitted:
+        user = authenticate_user(username, password)
+        if user:
+            st.session_state["srm_user"] = user
+            st.session_state["srm_login_time"] = time.time()
+            st.session_state["srm_chat_messages"] = []
+            st.session_state["srm_agent"] = None
+            st.success("ورود موفق بود.")
+            st.rerun()
+        st.error("نام کاربری یا رمز عبور معتبر نیست یا حساب غیرفعال است.")
+
+    with get_db() as db:
+        user_count = db.query(User).count()
+    if user_count == 0:
+        st.warning("هنوز حساب مدیریتی ساخته نشده است. ابتدا یک مدیر با دستور زیر بسازید؛ رمز عبور را در مخزن کد قرار ندهید.")
+        st.code("python -m app.auth.cli create-user admin --role admin")
+        st.caption("این دستور در محیط سرور اجرا می‌شود و رمز را به‌صورت امن و بدون نمایش در ترمینال دریافت می‌کند.")
+    st.divider()
+    st.caption("حالت نمایشی از داده‌های نمونه استفاده می‌کند؛ پیش از ارائه به کارفرما، داده‌های نمایشی را با داده‌های مجاز سازمان جایگزین کنید.")
+
+
+# Server-side Streamlit session state is per browser session. Each session owns its own agent.
+user = st.session_state.get("srm_user")
+try:
+    ttl_minutes = int(os.getenv("SRM_SESSION_TTL_MINUTES", "60"))
+except (TypeError, ValueError):
+    ttl_minutes = 60
+ttl_minutes = max(5, min(720, ttl_minutes))
+if user and time.time() - float(st.session_state.get("srm_login_time", 0)) > ttl_minutes * 60:
+    logout("session_expired")
+
+if not st.session_state.get("srm_user"):
+    render_login()
+    st.stop()
+
+user = st.session_state["srm_user"]
+# Revalidate the account on every rerun so password changes, role changes and
+# administrative disabling revoke already-open dashboard sessions.
+with get_db() as db:
+    current_user = db.query(User).filter(User.id == user.get("id")).first()
+    current_updated_at = current_user.updated_at.isoformat() if current_user and current_user.updated_at else ""
+    is_valid_session = bool(current_user and current_user.is_active and current_updated_at == user.get("updated_at", ""))
+if not is_valid_session:
+    logout("session_revoked")
+role = current_user.role
+
+ROLE_PAGES = {
+    "admin": ["🏠 داشبورد مدیریتی", "🤖 گفتگو با ایجنت", "📦 موجودی و هشدارها", "🛒 پیشنهاد خرید", "🏅 تأمین‌کنندگان", "⚙️ مدیریت کاربران"],
+    "purchasing": ["🏠 داشبورد مدیریتی", "🤖 گفتگو با ایجنت", "📦 موجودی و هشدارها", "🛒 پیشنهاد خرید", "🏅 تأمین‌کنندگان"],
+    "warehouse": ["🏠 داشبورد مدیریتی", "🤖 گفتگو با ایجنت", "📦 موجودی و هشدارها"],
+    "viewer": ["🏠 داشبورد مدیریتی", "🤖 گفتگو با ایجنت"],
+}
 
 with st.sidebar:
-    st.image("https://img.icons8.com/color/96/factory.png", width=70)
-    st.title("پارس فولاد سبزوار")
+    st.title("🏭 پارس فولاد سبزوار")
     st.caption("دستیار هوشمند بازرگانی")
-    
+    st.write(f"کاربر: **{user['username']}**")
+    st.caption(f"نقش: {role} · انقضای نشست: {ttl_minutes} دقیقه")
+    page = st.radio("منو", ROLE_PAGES.get(role, ROLE_PAGES["viewer"]), label_visibility="collapsed")
     st.divider()
-    
-    page = st.radio(
-        "منو",
-        ["🏠 داشبورد مدیریتی", "🤖 گفتگو با ایجنت", "📦 موجودی و هشدارها", "🛒 پیشنهاد خرید", "🏅 تأمین‌کنندگان"],
-        label_visibility="collapsed"
-    )
-    
-    st.divider()
-    st.caption(f"آخرین به‌روزرسانی: {datetime.now().strftime('%H:%M')}")
-    
-    if st.button("🔄 بارگذاری مجدد داده‌ها"):
-        st.cache_resource.clear()
-        st.rerun()
+    if st.button("خروج از حساب", use_container_width=True):
+        logout()
+    st.caption(f"آخرین به‌روزرسانی: {datetime.now().strftime('%Y-%m-%d %H:%M')}")
 
 
-# ============================================================
-# صفحه داشبورد مدیریتی
-# ============================================================
+def require_role(*allowed_roles: str) -> bool:
+    if role not in allowed_roles:
+        st.error("شما مجوز دسترسی به این عملیات را ندارید.")
+        return False
+    return True
+
+
+def current_agent():
+    # Never use st.cache_resource for a mutable agent or conversation memory.
+    if st.session_state.get("srm_agent") is None:
+        from app.agent.srm_agent import SRMAgent
+        st.session_state["srm_agent"] = SRMAgent()
+    return st.session_state["srm_agent"]
+
 
 if page == "🏠 داشبورد مدیریتی":
-    st.markdown('<div class="main-header">📊 داشبورد مدیریتی بازرگانی</div>', unsafe_allow_html=True)
-    st.markdown('<div class="sub-header">نمای کلی وضعیت موجودی، ریسک توقف و عملکرد تأمین</div>', unsafe_allow_html=True)
-
-    # KPIها
+    st.title("📊 داشبورد مدیریتی بازرگانی")
+    st.caption("نمای کلی موجودی، ریسک توقف تولید و عملکرد تأمین")
     with get_db() as db:
-        total_parts = db.query(Part).filter(Part.is_active == True).count()
-        critical_risk = db.query(Part).filter(
-            Part.is_active == True,
-            Part.criticality == CriticalityLevel.CRITICAL,
-            Part.current_stock <= Part.reorder_point
-        ).count()
-        high_risk = db.query(Part).filter(
-            Part.is_active == True,
-            Part.criticality == CriticalityLevel.HIGH,
-            Part.current_stock <= Part.reorder_point
-        ).count()
-        zero_stock = db.query(Part).filter(Part.is_active == True, Part.current_stock <= 0).count()
-        below_rop = db.query(Part).filter(
-            Part.is_active == True,
-            Part.current_stock <= Part.reorder_point
-        ).count()
-
-    col1, col2, col3, col4, col5 = st.columns(5)
-    col1.metric("کل قطعات", total_parts)
-    col2.metric("بحرانی در ریسک", critical_risk, delta=None if critical_risk == 0 else f"{critical_risk} مورد", delta_color="inverse")
-    col3.metric("اهمیت بالا در ریسک", high_risk, delta_color="inverse")
-    col4.metric("موجودی صفر", zero_stock, delta_color="inverse")
-    col5.metric("زیر نقطه سفارش", below_rop, delta_color="inverse")
-
-    st.divider()
-
-    # دو ستون اصلی
+        active = db.query(Part).filter(Part.is_active.is_(True))
+        total_parts = active.count()
+        critical_risk = active.filter(Part.criticality == CriticalityLevel.CRITICAL, Part.current_stock <= Part.reorder_point).count()
+        high_risk = active.filter(Part.criticality == CriticalityLevel.HIGH, Part.current_stock <= Part.reorder_point).count()
+        zero_stock = active.filter(Part.current_stock <= 0).count()
+        below_rop = active.filter(Part.current_stock <= Part.reorder_point).count()
+    cols = st.columns(5)
+    for col, label, value in zip(cols, ["کل قطعات", "بحرانی در ریسک", "اهمیت بالا در ریسک", "موجودی صفر", "زیر نقطه سفارش"], [total_parts, critical_risk, high_risk, zero_stock, below_rop]):
+        col.metric(label, value)
     left, right = st.columns([1.2, 1])
-
     with left:
         st.subheader("🚨 قطعات بحرانی در ریسک توقف")
-        risk_text = get_critical_parts_at_risk()
-        st.markdown(risk_text)
-
+        st.markdown(get_critical_parts_at_risk())
     with right:
         st.subheader("📌 خلاصه اجرایی")
-        summary = get_management_summary()
-        st.markdown(summary)
-
-        st.subheader("🛒 پیشنهاد سریع خرید")
-        if st.button("تولید پیشنهاد خرید هوشمند"):
-            with st.spinner("در حال تحلیل..."):
-                suggestion = suggest_purchase(only_critical=True, top_n=5)
-                st.markdown(suggestion)
-
-    # نمودار توزیع بحرانی بودن
-    st.divider()
-    st.subheader("📈 توزیع قطعات بر اساس سطح بحرانی بودن")
-    
+        st.markdown(get_management_summary())
+        if role in {"admin", "purchasing"} and st.button("تولید پیشنهاد خرید سریع"):
+            st.markdown(suggest_purchase(only_critical=True, top_n=5))
     with get_db() as db:
-        parts = db.query(Part).filter(Part.is_active == True).all()
-        df = pd.DataFrame([{
-            "سطح": p.criticality.value,
-            "موجودی": p.current_stock,
-            "نقطه سفارش": p.reorder_point,
-            "تأثیر توقف": p.production_impact_score,
-            "نام": p.name
-        } for p in parts])
-
+        parts = db.query(Part).filter(Part.is_active.is_(True)).all()
+        df = pd.DataFrame([{"سطح بحرانی": p.criticality.value, "نام": p.name, "موجودی": p.current_stock} for p in parts])
     if not df.empty:
-        fig = px.pie(df, names="سطح", title="توزیع سطح بحرانی بودن قطعات",
-                     color_discrete_map={
-                         "critical": "#e53e3e",
-                         "high": "#dd6b20",
-                         "medium": "#d69e2e",
-                         "low": "#38a169"
-                     })
-        st.plotly_chart(fig, use_container_width=True)
-
-
-# ============================================================
-# صفحه گفتگو با ایجنت
-# ============================================================
+        st.plotly_chart(px.pie(df, names="سطح بحرانی", title="توزیع قطعات بر اساس سطح بحرانی"), use_container_width=True)
+    st.caption("توجه: مقادیر مالی و موجودی تا زمان اتصال به داده‌های تأییدشده سازمان، صرفاً نمونه نمایشی هستند.")
 
 elif page == "🤖 گفتگو با ایجنت":
-    st.markdown('<div class="main-header">🤖 دستیار هوشمند بازرگانی</div>', unsafe_allow_html=True)
-    st.markdown('<div class="sub-header">سوال خود را به زبان فارسی بپرسید. ایجنت از داده‌های واقعی استفاده می‌کند.</div>', unsafe_allow_html=True)
-
-    # نمونه سوالات
-    with st.expander("💡 نمونه سوالات پیشنهادی"):
-        st.markdown("""
-        - خلاصه وضعیت موجودی را بده
-        - قطعات بحرانی که ریسک توقف دارند کدامند؟
-        - برای یاتاقان ۶۲۲۰ نقطه سفارش را حساب کن
-        - پیشنهاد خرید هوشمند بده
-        - عملکرد تأمین‌کنندگان را مقایسه کن
-        - قطعه پمپ هیدرولیک را پیدا کن
-        - کدام قطعات موجودی‌شان صفر شده؟
-        """)
-
-    # تاریخچه چت
-    if "messages" not in st.session_state:
-        st.session_state.messages = [
-            {"role": "assistant", "content": "سلام! من دستیار هوشمند بازرگانی پارس فولاد سبزوار هستم. چطور می‌تونم کمکتون کنم؟"}
-        ]
-
-    for msg in st.session_state.messages:
+    st.title("🤖 گفتگو با دستیار هوشمند بازرگانی")
+    st.caption("ابزارهای مکالمه فقط‌خواندنی هستند؛ هیچ سفارش خریدی از طریق گفتگو ثبت نمی‌شود.")
+    if "srm_chat_messages" not in st.session_state:
+        st.session_state["srm_chat_messages"] = []
+    for msg in st.session_state["srm_chat_messages"]:
         with st.chat_message(msg["role"]):
             st.markdown(msg["content"])
-
-    # ورودی کاربر
-    if prompt := st.chat_input("سوال خود را بنویسید..."):
-        st.session_state.messages.append({"role": "user", "content": prompt})
+    prompt = st.chat_input("سؤال خود را به فارسی بنویسید...")
+    if prompt:
+        st.session_state["srm_chat_messages"].append({"role": "user", "content": prompt})
         with st.chat_message("user"):
             st.markdown(prompt)
-
         with st.chat_message("assistant"):
-            with st.spinner("در حال تحلیل و فکر کردن..."):
+            with st.spinner("در حال تحلیل..."):
                 try:
-                    response = agent.chat(prompt)
-                except Exception as e:
-                    response = f"متأسفانه خطایی رخ داد: {str(e)}\n\nلطفاً کلید API را در فایل .env بررسی کنید."
+                    response = current_agent().chat(prompt)
+                except Exception as exc:
+                    response = f"در اجرای دستیار خطایی رخ داد: {exc}"
                 st.markdown(response)
-        
-        st.session_state.messages.append({"role": "assistant", "content": response})
-
-    if st.button("🧹 پاک کردن تاریخچه گفتگو"):
-        st.session_state.messages = [
-            {"role": "assistant", "content": "تاریخچه پاک شد. چطور می‌تونم کمکتون کنم؟"}
-        ]
-        agent.reset()
+        st.session_state["srm_chat_messages"].append({"role": "assistant", "content": response})
+    if st.button("پاک کردن تاریخچه گفتگو"):
+        st.session_state["srm_chat_messages"] = []
+        if st.session_state.get("srm_agent") is not None:
+            st.session_state["srm_agent"].reset()
         st.rerun()
 
-
-# ============================================================
-# صفحه موجودی
-# ============================================================
-
 elif page == "📦 موجودی و هشدارها":
-    st.markdown('<div class="main-header">📦 مدیریت موجودی و هشدارها</div>', unsafe_allow_html=True)
-
-    col1, col2 = st.columns(2)
-    with col1:
+    st.title("📦 مدیریت موجودی و هشدارها")
+    c1, c2 = st.columns(2)
+    with c1:
         only_risk = st.checkbox("فقط موارد زیر نقطه سفارش", value=True)
-    with col2:
-        crit_filter = st.selectbox("فیلتر سطح بحرانی", ["همه", "critical", "high", "medium", "low"])
-
-    criticality = None if crit_filter == "همه" else crit_filter
-    status_text = get_inventory_status(criticality=criticality, only_below_reorder=only_risk)
-    st.markdown(status_text)
-
-    st.divider()
-    st.subheader("جدول کامل موجودی")
-    
+    with c2:
+        criticality = st.selectbox("سطح بحرانی", ["همه", "critical", "high", "medium", "low"])
+    st.markdown(get_inventory_status(criticality=None if criticality == "همه" else criticality, only_below_reorder=only_risk))
     with get_db() as db:
-        parts = db.query(Part).filter(Part.is_active == True).order_by(Part.production_impact_score.desc()).all()
+        parts = db.query(Part).filter(Part.is_active.is_(True)).order_by(Part.production_impact_score.desc()).all()
         df = pd.DataFrame([{
-            "کد": p.code,
-            "نام قطعه": p.name,
-            "موجودی": p.current_stock,
-            "واحد": p.unit,
-            "نقطه سفارش": round(p.reorder_point, 1),
-            "حداقل": p.min_stock,
-            "سطح": p.criticality.value,
-            "تأثیر توقف": p.production_impact_score,
+            "کد": p.code, "نام قطعه": p.name, "موجودی": p.current_stock, "واحد": p.unit,
+            "نقطه سفارش": round(p.reorder_point, 2), "حداقل": p.min_stock,
+            "سطح": p.criticality.value, "تأثیر توقف": p.production_impact_score,
             "تأمین‌کننده": p.preferred_supplier.name if p.preferred_supplier else "-",
-            "زمان تحویل (روز)": p.lead_time_days
+            "زمان تحویل (روز)": p.lead_time_days,
         } for p in parts])
-    
-    st.dataframe(df, use_container_width=True, height=500)
-
-
-# ============================================================
-# صفحه پیشنهاد خرید
-# ============================================================
+    st.dataframe(df, use_container_width=True, hide_index=True)
+    if role == "admin":
+        with st.expander("عملیات مدیریتی — محاسبه مجدد نقطه سفارش"):
+            confirm = st.checkbox("می‌دانم این عملیات نقطه سفارش قطعات فعال را تغییر می‌دهد.")
+            safety_days = st.number_input("روزهای موجودی ایمنی", min_value=0, max_value=365, value=7)
+            if st.button("اجرای محاسبه مجدد", disabled=not confirm):
+                result = recalculate_all_reorder_points(int(safety_days))
+                with get_db() as db:
+                    audit_event(db, user["username"], "recalculate_reorder_points", result)
+                st.success(result)
 
 elif page == "🛒 پیشنهاد خرید":
-    st.markdown('<div class="main-header">🛒 پیشنهاد خرید هوشمند</div>', unsafe_allow_html=True)
-    st.markdown("اولویت‌بندی بر اساس **ریسک توقف تولید** و سطح بحرانی بودن قطعات")
-
-    only_crit = st.checkbox("فقط قطعات بحرانی و اهمیت بالا", value=True)
-    top_n = st.slider("تعداد پیشنهادات", 5, 20, 10)
-
-    if st.button("🚀 تولید پیشنهاد خرید", type="primary"):
-        with st.spinner("در حال محاسبه اولویت‌ها و مقادیر بهینه..."):
-            result = suggest_purchase(only_critical=only_crit, top_n=top_n)
-            st.markdown(result)
-
-
-# ============================================================
-# صفحه تأمین‌کنندگان
-# ============================================================
+    if not require_role("admin", "purchasing"):
+        st.stop()
+    st.title("🛒 پیشنهاد خرید هوشمند")
+    st.caption("این خروجی پیشنهاد تحلیلی است، نه سفارش خرید ثبت‌شده.")
+    only_critical = st.checkbox("فقط قطعات بحرانی و با اهمیت بالا", value=True)
+    top_n = st.slider("تعداد پیشنهادها", 1, 50, 10)
+    if st.button("تولید پیشنهاد خرید", type="primary"):
+        st.markdown(suggest_purchase(only_critical=only_critical, top_n=top_n))
 
 elif page == "🏅 تأمین‌کنندگان":
-    st.markdown('<div class="main-header">🏅 تحلیل عملکرد تأمین‌کنندگان</div>', unsafe_allow_html=True)
-
-    from app.tools.srm_tools import get_supplier_performance
-    result = get_supplier_performance()
-    st.markdown(result)
-
-    st.divider()
+    if not require_role("admin", "purchasing"):
+        st.stop()
+    st.title("🏅 تحلیل عملکرد تأمین‌کنندگان")
+    st.markdown(get_supplier_performance())
     with get_db() as db:
-        suppliers = db.query(Supplier).filter(Supplier.is_active == True).all()
+        suppliers = db.query(Supplier).filter(Supplier.is_active.is_(True)).all()
         df = pd.DataFrame([{
-            "کد": s.code,
-            "نام": s.name,
-            "امتیاز": s.rating,
-            "تحویل به موقع %": s.on_time_delivery_rate,
-            "کیفیت %": s.quality_score,
-            "رقابت قیمت %": s.price_competitiveness,
-            "زمان تحویل": s.lead_time_days,
-            "شهر": s.city
+            "کد": s.code, "نام": s.name, "امتیاز": s.rating,
+            "تحویل به موقع %": s.on_time_delivery_rate, "کیفیت %": s.quality_score,
+            "رقابت قیمت %": s.price_competitiveness, "زمان تحویل": s.lead_time_days, "شهر": s.city,
         } for s in suppliers])
-    
-    st.dataframe(df, use_container_width=True)
-
-    # نمودار راداری ساده
+    st.dataframe(df, use_container_width=True, hide_index=True)
     if not df.empty:
         fig = go.Figure()
         for _, row in df.iterrows():
             fig.add_trace(go.Scatterpolar(
-                r=[row["امتیاز"]*20, row["تحویل به موقع %"], row["کیفیت %"], row["رقابت قیمت %"]],
-                theta=["امتیاز کلی", "تحویل به موقع", "کیفیت", "رقابت قیمت"],
-                fill='toself',
-                name=row["نام"]
+                r=[row["امتیاز"] * 20, row["تحویل به موقع %"], row["کیفیت %"], row["رقابت قیمت %"]],
+                theta=["امتیاز کلی", "تحویل به موقع", "کیفیت", "رقابت قیمت"], fill="toself", name=row["نام"],
             ))
-        fig.update_layout(title="مقایسه تأمین‌کنندگان", polar=dict(radialaxis=dict(visible=True, range=[0, 100])))
+        fig.update_layout(title="مقایسه تأمین‌کنندگان", polar={"radialaxis": {"visible": True, "range": [0, 100]}})
         st.plotly_chart(fig, use_container_width=True)
+
+elif page == "⚙️ مدیریت کاربران":
+    if not require_role("admin"):
+        st.stop()
+    st.title("⚙️ مدیریت کاربران")
+    with st.expander("ایجاد کاربر جدید", expanded=True):
+        with st.form("create_user_form", clear_on_submit=True):
+            new_username = st.text_input("نام کاربری")
+            new_role = st.selectbox("نقش", ["viewer", "warehouse", "purchasing", "admin"])
+            new_password = st.text_input("رمز عبور (حداقل ۱۲ نویسه)", type="password")
+            submitted = st.form_submit_button("ایجاد کاربر")
+        if submitted:
+            try:
+                with get_db() as db:
+                    created = create_user(db, new_username, new_password, new_role)
+                st.success(f"کاربر {created.username} با نقش {created.role} ایجاد شد.")
+            except ValueError as exc:
+                st.error(str(exc))
+    with st.expander("تغییر رمز یا وضعیت کاربر"):
+        with get_db() as db:
+            users = db.query(User).order_by(User.username).all()
+            user_options = {f"{u.username} ({u.role})": u.username for u in users}
+        if user_options:
+            selected_label = st.selectbox("حساب", list(user_options))
+            target = user_options[selected_label]
+            changed_password = st.text_input("رمز جدید (خالی بگذارید تا تغییر نکند)", type="password")
+            c1, c2 = st.columns(2)
+            if c1.button("ثبت رمز جدید"):
+                try:
+                    with get_db() as db:
+                        set_user_password(db, target, changed_password)
+                    st.success("رمز عبور به‌روز شد.")
+                except ValueError as exc:
+                    st.error(str(exc))
+            if c2.button("فعال/غیرفعال کردن حساب"):
+                if target == user["username"]:
+                    st.error("نمی‌توانید حساب خودتان را از این صفحه غیرفعال کنید.")
+                else:
+                    try:
+                        with get_db() as db:
+                            target_user = db.query(User).filter(User.username == target).first()
+                            set_user_active(db, target, not target_user.is_active)
+                        st.success("وضعیت حساب به‌روز شد.")
+                        st.rerun()
+                    except ValueError as exc:
+                        st.error(str(exc))
+    st.subheader("رویدادهای امنیتی اخیر")
+    with get_db() as db:
+        logs = db.query(AuditLog).order_by(AuditLog.created_at.desc()).limit(100).all()
+        audit_df = pd.DataFrame([{"زمان": x.created_at, "کاربر": x.username, "رویداد": x.action, "جزئیات": x.details} for x in logs])
+    if not audit_df.empty:
+        st.dataframe(audit_df, use_container_width=True, hide_index=True)
+    else:
+        st.info("هنوز رویداد امنیتی ثبت نشده است.")

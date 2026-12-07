@@ -37,9 +37,11 @@ def get_inventory_status(
                 crit = CriticalityLevel(criticality.lower())
                 query = query.filter(Part.criticality == crit)
             except ValueError:
-                pass
-
-        parts = query.order_by(Part.production_impact_score.desc()).limit(limit).all()
+                return "سطح بحرانی نامعتبر است؛ یکی از critical, high, medium, low را وارد کنید."
+        if only_below_reorder:
+            # Apply the filter in SQL before limit; otherwise high-stock rows can hide alerts.
+            query = query.filter(Part.current_stock <= Part.reorder_point)
+        parts = query.order_by(Part.production_impact_score.desc()).limit(max(1, min(int(limit), 500))).all()
 
         if not parts:
             return "هیچ قطعه‌ای یافت نشد."
@@ -56,9 +58,6 @@ def get_inventory_status(
                 alerts.append(p)
             elif p.current_stock <= p.min_stock:
                 status = "🟡 نزدیک حداقل"
-
-            if only_below_reorder and status == "✅ عادی":
-                continue
 
             rows.append({
                 "کد": p.code,
@@ -100,13 +99,14 @@ def get_critical_parts_at_risk() -> str:
         result = f"🚨 {len(parts)} قطعه بحرانی در وضعیت ریسک توقف تولید:\n\n"
         
         for i, p in enumerate(parts, 1):
-            days_left = p.current_stock / p.avg_daily_consumption if p.avg_daily_consumption > 0 else 999
+            days_left = (max(0.0, p.current_stock) / p.avg_daily_consumption) if p.avg_daily_consumption and p.avg_daily_consumption > 0 else None
             supplier_name = p.preferred_supplier.name if p.preferred_supplier else "نامشخص"
             
             result += f"{i}. **{p.name}** ({p.code})\n"
             result += f"   - موجودی فعلی: {p.current_stock:.1f} {p.unit}\n"
             result += f"   - نقطه سفارش: {p.reorder_point:.1f}\n"
-            result += f"   - روزهای باقی‌مانده تقریبی: {days_left:.1f} روز\n"
+            days_left_text = f"{days_left:.1f} روز" if days_left is not None else "مصرف روزانه ثبت نشده"
+            result += f"   - روزهای باقی‌مانده تقریبی: {days_left_text}\n"
             result += f"   - تأمین‌کننده پیشنهادی: {supplier_name}\n"
             result += f"   - زمان تحویل: {p.lead_time_days} روز\n"
             result += f"   - امتیاز تأثیر توقف: {p.production_impact_score}/10\n"
@@ -124,12 +124,17 @@ def get_critical_parts_at_risk() -> str:
 def calculate_reorder_point(
     part_code: str,
     safety_days: int = 7,
-    update_db: bool = True
+    update_db: bool = False
 ) -> str:
     """
     نقطه سفارش را بر اساس فرمول کلاسیک محاسبه می‌کند:
     ROP = (متوسط مصرف روزانه × زمان تحویل) + موجودی ایمنی
     """
+    if not isinstance(safety_days, int) or not 0 <= safety_days <= 365:
+        return "تعداد روزهای موجودی ایمنی باید عدد صحیحی بین ۰ تا ۳۶۵ باشد."
+    part_code = (part_code or "").strip()
+    if not part_code:
+        return "کد قطعه الزامی است."
     with get_db() as db:
         part = db.query(Part).filter(Part.code == part_code).first()
         if not part:
@@ -159,6 +164,8 @@ def calculate_reorder_point(
 
 def recalculate_all_reorder_points(safety_days: int = 7) -> str:
     """محاسبه مجدد نقطه سفارش برای همه قطعات فعال"""
+    if not isinstance(safety_days, int) or not 0 <= safety_days <= 365:
+        return "تعداد روزهای موجودی ایمنی باید عدد صحیحی بین ۰ تا ۳۶۵ باشد."
     with get_db() as db:
         parts = db.query(Part).filter(Part.is_active == True).all()
         updated = 0
@@ -183,6 +190,8 @@ def suggest_purchase(
     """
     لیست پیشنهاد خرید هوشمند بر اساس اولویت ریسک توقف تولید.
     """
+    if not isinstance(top_n, int) or not 1 <= top_n <= 50:
+        return "تعداد پیشنهادها باید عدد صحیحی بین ۱ تا ۵۰ باشد."
     with get_db() as db:
         query = db.query(Part).filter(
             Part.is_active == True,
@@ -200,14 +209,15 @@ def suggest_purchase(
 
         result = f"🛒 پیشنهاد خرید هوشمند (اولویت‌بندی شده بر اساس ریسک توقف):\n\n"
         
-        total_estimated = 0
+        totals_by_currency = {}
         for i, p in enumerate(parts, 1):
             # مقدار پیشنهادی: تا رسیدن به حداکثر یا ۲ برابر نقطه سفارش
             target = max(p.max_stock, p.reorder_point * 2)
             qty = max(target - p.current_stock, p.economic_order_qty or (p.reorder_point * 1.5))
             qty = round(qty, 1)
             cost = qty * (p.unit_price or 0)
-            total_estimated += cost
+            currency = (p.currency or "نامشخص").upper()
+            totals_by_currency[currency] = totals_by_currency.get(currency, 0) + cost
 
             supplier = p.preferred_supplier.name if p.preferred_supplier else "تعیین نشده"
             lead = p.lead_time_days or 14
@@ -219,7 +229,9 @@ def suggest_purchase(
             result += f"   - برآورد هزینه: {cost:,.0f} ریال\n"
             result += f"   - دلیل اولویت: تأثیر توقف {p.production_impact_score}/10 | سطح {p.criticality.value}\n\n"
 
-        result += f"💰 **جمع برآورد هزینه این پیشنهادات: {total_estimated:,.0f} ریال**"
+        result += "💰 **جمع برآورد هزینه به تفکیک ارز:**\\n"
+        for currency, total in sorted(totals_by_currency.items()):
+            result += f"- {currency}: {total:,.0f}\\n"
         return result
 
 
@@ -317,10 +329,10 @@ def get_management_summary() -> str:
             Part.is_single_source == True
         ).count()
 
-        # ارزش موجودی تقریبی
-        inventory_value = db.query(func.sum(Part.current_stock * Part.unit_price)).filter(
+        # Values in different currencies must not be added without an exchange rate.
+        currency_rows = db.query(Part.currency, func.sum(Part.current_stock * Part.unit_price)).filter(
             Part.is_active == True
-        ).scalar() or 0
+        ).group_by(Part.currency).all()
 
         result = f"""
 📌 **خلاصه مدیریتی سامانه SRM - پارس فولاد سبزوار**
@@ -328,7 +340,7 @@ def get_management_summary() -> str:
 
 🔢 آمار کلی:
 - تعداد کل قطعات فعال: {total_parts}
-- ارزش تقریبی موجودی: {inventory_value:,.0f} ریال
+- ارزش تقریبی موجودی به تفکیک ارز:\n{chr(10).join(f'  - {currency or "نامشخص"}: {amount or 0:,.0f}' for currency, amount in currency_rows)}
 
 ⚠️ وضعیت ریسک:
 - قطعات بحرانی زیر نقطه سفارش: **{critical_at_risk}** مورد
@@ -346,7 +358,11 @@ def get_management_summary() -> str:
 # لیست ابزارها برای LangChain
 # ============================================================
 
-from langchain_core.tools import tool
+try:
+    from langchain_core.tools import tool
+except ImportError:  # allows data-backed demo mode without LangChain installed
+    def tool(func):
+        return func
 
 @tool
 def tool_get_inventory_status(criticality: str = "", only_below_reorder: bool = False) -> str:
@@ -361,7 +377,7 @@ def tool_get_critical_parts_at_risk() -> str:
 @tool
 def tool_calculate_reorder_point(part_code: str, safety_days: int = 7) -> str:
     """نقطه سفارش یک قطعه را محاسبه می‌کند. کد قطعه را وارد کنید."""
-    return calculate_reorder_point(part_code, safety_days)
+    return calculate_reorder_point(part_code, safety_days, update_db=False)
 
 @tool
 def tool_suggest_purchase(only_critical: bool = True, top_n: int = 10) -> str:
@@ -398,5 +414,5 @@ SRM_TOOLS = [
     tool_get_supplier_performance,
     tool_search_part,
     tool_get_management_summary,
-    tool_recalculate_all_rop,
+    # Mutating bulk recalculation is intentionally excluded from LLM tools.
 ]

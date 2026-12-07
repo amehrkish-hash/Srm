@@ -1,0 +1,29 @@
+name: SRM checks
+
+on:
+  push:
+    branches: [delivery/hardened-demo]
+  pull_request:
+    branches: [main]
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    env:
+      LLM_PROVIDER: demo
+      SRM_DEMO_MODE: "true"
+      DATABASE_URL: sqlite:////tmp/srm_ci.db
+      SRM_ADMIN_USERNAME: ciadmin
+      SRM_ADMIN_PASSWORD: CI-Only-Secure-Password-12!
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install dependencies
+        run: python -m pip install -r requirements-demo.txt
+      - name: Compile Python sources
+        run: python -m compileall -q app main.py demo_cli.py
+      - name: Run tests
+        run: python -m pytest -q

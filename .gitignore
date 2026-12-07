@@ -1,0 +1,25 @@
+# Secrets and local environment
+.env
+.env.*.local
+.streamlit/secrets.toml
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Runtime data and logs
+data/*.db
+data/*.sqlite*
+*.log
+output.mp3
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
