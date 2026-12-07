@@ -1,11 +1,12 @@
 """Database-backed user authentication and local admin bootstrap."""
 
 import os
+from datetime import datetime, timedelta
 from typing import Optional
 from sqlalchemy.orm import Session
 
 from app.database.connection import get_db
-from app.database.models import User, AuditLog
+from app.database.models import User, AuditLog, LoginAttempt
 from .security import hash_password, verify_password
 
 VALID_ROLES = {"admin", "purchasing", "warehouse", "viewer"}
@@ -51,16 +52,25 @@ def ensure_bootstrap_admin() -> bool:
 
 
 def authenticate_user(username: str, password: str) -> Optional[dict]:
-    username = (username or "").strip().lower()
+    username = (username or "").strip().lower()[:120]
     if not username or not password:
         return None
     with get_db() as db:
-        user = db.query(User).filter(User.username == username).first()
-        if user is None or not user.is_active:
-            audit_event(db, username, "login_failed", "unknown or inactive account")
+        cutoff = datetime.utcnow() - timedelta(minutes=15)
+        failed_count = db.query(LoginAttempt).filter(
+            LoginAttempt.username == username,
+            LoginAttempt.succeeded.is_(False),
+            LoginAttempt.created_at >= cutoff,
+        ).count()
+        if failed_count >= 5:
+            audit_event(db, username, "login_throttled", "five or more failed attempts in 15 minutes")
             return None
-        if not verify_password(password, user.password_hash):
-            audit_event(db, username, "login_failed", "invalid password")
+        user = db.query(User).filter(User.username == username).first()
+        valid = bool(user and user.is_active and verify_password(password, user.password_hash))
+        db.add(LoginAttempt(username=username, succeeded=valid))
+        db.commit()
+        if not valid:
+            audit_event(db, username, "login_failed", "unknown, inactive account or invalid password")
             return None
         audit_event(db, username, "login_succeeded")
         return {"id": user.id, "username": user.username, "role": user.role}
