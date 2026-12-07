@@ -3,11 +3,18 @@
 import os
 from typing import Annotated, Sequence, TypedDict
 
-from langgraph.graph import END, StateGraph
-from langgraph.prebuilt import ToolNode
-from langgraph.graph.message import add_messages
 from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
+
+try:
+    from langgraph.graph import END, StateGraph
+    from langgraph.prebuilt import ToolNode
+    from langgraph.graph.message import add_messages
+except ImportError:  # demo-only environments may omit LangGraph
+    END = None
+    StateGraph = None
+    ToolNode = None
+    add_messages = None
 
 from app.tools.srm_tools import (
     SRM_TOOLS,
@@ -61,6 +68,8 @@ def get_llm():
 
 
 def create_srm_agent():
+    if StateGraph is None or ToolNode is None:
+        raise RuntimeError("LangGraph is not installed. Install requirements.txt for live AI mode.")
     llm_with_tools = get_llm().bind_tools(SRM_TOOLS)
 
     def agent_node(state: AgentState):
