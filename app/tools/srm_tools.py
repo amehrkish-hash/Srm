@@ -357,7 +357,11 @@ def get_management_summary() -> str:
 # لیست ابزارها برای LangChain
 # ============================================================
 
-from langchain_core.tools import tool
+try:
+    from langchain_core.tools import tool
+except ImportError:  # allows data-backed demo mode without LangChain installed
+    def tool(func):
+        return func
 
 @tool
 def tool_get_inventory_status(criticality: str = "", only_below_reorder: bool = False) -> str:
