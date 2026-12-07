@@ -86,7 +86,11 @@ def render_login():
 
 # Server-side Streamlit session state is per browser session. Each session owns its own agent.
 user = st.session_state.get("srm_user")
-ttl_minutes = max(5, min(720, int(os.getenv("SRM_SESSION_TTL_MINUTES", "60"))))
+try:
+    ttl_minutes = int(os.getenv("SRM_SESSION_TTL_MINUTES", "60"))
+except (TypeError, ValueError):
+    ttl_minutes = 60
+ttl_minutes = max(5, min(720, ttl_minutes))
 if user and time.time() - float(st.session_state.get("srm_login_time", 0)) > ttl_minutes * 60:
     logout("session_expired")
 
