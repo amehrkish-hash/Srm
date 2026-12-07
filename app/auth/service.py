@@ -56,7 +56,9 @@ def authenticate_user(username: str, password: str) -> Optional[dict]:
     if not username or not password:
         return None
     with get_db() as db:
-        cutoff = datetime.utcnow() - timedelta(minutes=15)
+        now = datetime.utcnow()
+        cutoff = now - timedelta(minutes=15)
+        db.query(LoginAttempt).filter(LoginAttempt.created_at < now - timedelta(days=1)).delete(synchronize_session=False)
         failed_count = db.query(LoginAttempt).filter(
             LoginAttempt.username == username,
             LoginAttempt.succeeded.is_(False),
@@ -73,7 +75,12 @@ def authenticate_user(username: str, password: str) -> Optional[dict]:
             audit_event(db, username, "login_failed", "unknown, inactive account or invalid password")
             return None
         audit_event(db, username, "login_succeeded")
-        return {"id": user.id, "username": user.username, "role": user.role}
+        return {
+            "id": user.id,
+            "username": user.username,
+            "role": user.role,
+            "updated_at": user.updated_at.isoformat() if user.updated_at else "",
+        }
 
 
 def set_user_password(db: Session, username: str, password: str) -> None:
