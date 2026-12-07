@@ -95,7 +95,15 @@ if not st.session_state.get("srm_user"):
     st.stop()
 
 user = st.session_state["srm_user"]
-role = user["role"]
+# Revalidate the account on every rerun so password changes, role changes and
+# administrative disabling revoke already-open dashboard sessions.
+with get_db() as db:
+    current_user = db.query(User).filter(User.id == user.get("id")).first()
+    current_updated_at = current_user.updated_at.isoformat() if current_user and current_user.updated_at else ""
+    is_valid_session = bool(current_user and current_user.is_active and current_updated_at == user.get("updated_at", ""))
+if not is_valid_session:
+    logout("session_revoked")
+role = current_user.role
 
 ROLE_PAGES = {
     "admin": ["🏠 داشبورد مدیریتی", "🤖 گفتگو با ایجنت", "📦 موجودی و هشدارها", "🛒 پیشنهاد خرید", "🏅 تأمین‌کنندگان", "⚙️ مدیریت کاربران"],
