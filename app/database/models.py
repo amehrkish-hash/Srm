@@ -6,12 +6,37 @@ from datetime import datetime, date
 from typing import Optional
 from sqlalchemy import (
     Column, Integer, String, Float, Boolean, DateTime, Date, 
-    ForeignKey, Text, Enum as SQLEnum
+    ForeignKey, Text, Enum as SQLEnum, CheckConstraint, UniqueConstraint
 )
 from sqlalchemy.orm import relationship, declarative_base
 import enum
 
 Base = declarative_base()
+
+
+class User(Base):
+    """Authenticated dashboard account; passwords are stored only as salted hashes."""
+    __tablename__ = "users"
+    __table_args__ = (CheckConstraint("role IN ('admin','purchasing','warehouse','viewer')", name="ck_user_role"),)
+
+    id = Column(Integer, primary_key=True, index=True)
+    username = Column(String(120), unique=True, nullable=False, index=True)
+    password_hash = Column(String(255), nullable=False)
+    role = Column(String(20), nullable=False, default="viewer")
+    is_active = Column(Boolean, nullable=False, default=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
+
+
+class AuditLog(Base):
+    """Append-only audit events for security-sensitive actions."""
+    __tablename__ = "audit_logs"
+
+    id = Column(Integer, primary_key=True, index=True)
+    username = Column(String(120), index=True)
+    action = Column(String(80), nullable=False)
+    details = Column(Text)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False, index=True)
 
 
 class CriticalityLevel(str, enum.Enum):
