@@ -1,0 +1,2 @@
+# Optional Persian text-to-speech. Install after requirements.txt.
+edge-tts>=6.1.9,<8.0
