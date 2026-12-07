@@ -20,4 +20,4 @@ jobs:
       - name: Compile Python sources
         run: python -m compileall -q app main.py demo_cli.py
       - name: Run tests
-        run: pytest -q
+        run: python -m pytest -q
